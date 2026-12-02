@@ -476,6 +476,15 @@ namespace NeoKernel.Setup
                     ExtractZipWithProgress(zip, destRoot, ref doneBytes, totalBytes, sw, ct);
                 }
 
+                // Best-effort refresh of default_wallpaper.jpg directly from GitHub main branch
+                try
+                {
+                    string wpDest = Path.Combine(installDir, "assets", "default_wallpaper.jpg");
+                    OnlinePackageDownloader.TryFetchLatestWallpaperAsync(_manifestUrl, manifest, wpDest, ct)
+                        .GetAwaiter().GetResult();
+                }
+                catch { }
+
                 FinalizeInstallation(installDir, totalBytes, landscape, makeDesktop, makeStart);
 
                 // Clean up temporary downloaded zip cache after successful install

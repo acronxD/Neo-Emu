@@ -721,12 +721,20 @@ namespace NeoKernel.Shared
 
                 if (doWp)
                 {
-                    // Write default 1920x1080 wallpaper + ABX metadata, fix SELinux contexts, and refresh SystemUI
+                    int wpW = 1920, wpH = 1080;
+                    if (TryReadImageDimensions(wpAsset, out int detectedW, out int detectedH) &&
+                        detectedW >= 320 && detectedH >= 320 && detectedW <= 8192 && detectedH <= 8192)
+                    {
+                        wpW = detectedW;
+                        wpH = detectedH;
+                    }
+
+                    // Write default wallpaper + dynamic ABX metadata (supports 1080p/2K/4K JPG/PNG), fix SELinux contexts, and refresh SystemUI
                     string wpCmd =
                         "if [ -f /data/local/tmp/neork14_wp.jpg ]; then " +
                         "cp -f /data/local/tmp/neork14_wp.jpg /data/system/users/0/wallpaper && " +
                         "cp -f /data/local/tmp/neork14_wp.jpg /data/system/users/0/wallpaper_orig && " +
-                        "/system/bin/printf '<wp id=\\0473\\047 supportsMultiCrop=\\047false\\047 width=\\0471920\\047 height=\\0471080\\047 cropLeft=\\0470\\047 cropTop=\\0470\\047 cropRight=\\0471920\\047 cropBottom=\\0471080\\047 dimAmount=\\0470.0\\047 bindSource=\\047UNKNOWN\\047 name=\\047neork14_default\\047 backup=\\047true\\047 />\\n' > /data/local/tmp/wp.xml && " +
+                        $"/system/bin/printf '<wp id=\\0473\\047 supportsMultiCrop=\\047false\\047 width=\\047{wpW}\\047 height=\\047{wpH}\\047 cropLeft=\\0470\\047 cropTop=\\0470\\047 cropRight=\\047{wpW}\\047 cropBottom=\\047{wpH}\\047 dimAmount=\\0470.0\\047 bindSource=\\047UNKNOWN\\047 name=\\047neork14_default\\047 backup=\\047true\\047 />\\n' > /data/local/tmp/wp.xml && " +
                         "xml2abx /data/local/tmp/wp.xml /data/system/users/0/wallpaper_info.xml && " +
                         "chown system:system /data/system/users/0/wallpaper /data/system/users/0/wallpaper_orig /data/system/users/0/wallpaper_info.xml && " +
                         "chmod 600 /data/system/users/0/wallpaper /data/system/users/0/wallpaper_orig /data/system/users/0/wallpaper_info.xml && " +
@@ -747,6 +755,95 @@ namespace NeoKernel.Shared
                 RunAdb(adb, "unroot", 10000);
             }
             catch { }
+        }
+
+        public static bool TryReadImageDimensions(string filePath, out int width, out int height)
+        {
+            width = 0;
+            height = 0;
+            try
+            {
+                if (!File.Exists(filePath)) return false;
+                using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                byte[] hdr = new byte[32];
+                int n = fs.Read(hdr, 0, hdr.Length);
+                if (n < 24) return false;
+
+                // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width@16, height@20 (big-endian)
+                if (hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47 &&
+                    hdr[12] == (byte)'I' && hdr[13] == (byte)'H' && hdr[14] == (byte)'D' && hdr[15] == (byte)'R')
+                {
+                    width = (hdr[16] << 24) | (hdr[17] << 16) | (hdr[18] << 8) | hdr[19];
+                    height = (hdr[20] << 24) | (hdr[21] << 16) | (hdr[22] << 8) | hdr[23];
+                    return width > 0 && height > 0;
+                }
+
+                // WebP: RIFF....WEBP
+                if (n >= 30 && hdr[0] == (byte)'R' && hdr[1] == (byte)'I' && hdr[2] == (byte)'F' && hdr[3] == (byte)'F' &&
+                    hdr[8] == (byte)'W' && hdr[9] == (byte)'E' && hdr[10] == (byte)'B' && hdr[11] == (byte)'P')
+                {
+                    if (hdr[12] == (byte)'V' && hdr[13] == (byte)'P' && hdr[14] == (byte)'8' && hdr[15] == (byte)'X')
+                    {
+                        width = 1 + (hdr[24] | (hdr[25] << 8) | (hdr[26] << 16));
+                        height = 1 + (hdr[27] | (hdr[28] << 8) | (hdr[29] << 16));
+                        return width > 0 && height > 0;
+                    }
+                    if (hdr[12] == (byte)'V' && hdr[13] == (byte)'P' && hdr[14] == (byte)'8' && hdr[15] == (byte)' ')
+                    {
+                        width = (hdr[26] | (hdr[27] << 8)) & 0x3FFF;
+                        height = (hdr[28] | (hdr[29] << 8)) & 0x3FFF;
+                        return width > 0 && height > 0;
+                    }
+                    if (hdr[12] == (byte)'V' && hdr[13] == (byte)'P' && hdr[14] == (byte)'8' && hdr[15] == (byte)'L')
+                    {
+                        int bits = hdr[21] | (hdr[22] << 8) | (hdr[23] << 16) | (hdr[24] << 24);
+                        width = (bits & 0x3FFF) + 1;
+                        height = ((bits >> 14) & 0x3FFF) + 1;
+                        return width > 0 && height > 0;
+                    }
+                }
+
+                // JPEG: FF D8 ... scan segments for SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+                if (hdr[0] == 0xFF && hdr[1] == 0xD8)
+                {
+                    fs.Position = 2;
+                    while (fs.Position < fs.Length)
+                    {
+                        int b = fs.ReadByte();
+                        if (b == -1) break;
+                        if (b != 0xFF) continue;
+
+                        int marker;
+                        do { marker = fs.ReadByte(); } while (marker == 0xFF);
+                        if (marker == -1 || marker == 0xD9 || marker == 0xDA) break;
+                        if (marker >= 0xD0 && marker <= 0xD8 || marker == 0x01) continue;
+
+                        int lenHi = fs.ReadByte();
+                        int lenLo = fs.ReadByte();
+                        if (lenHi < 0 || lenLo < 0) break;
+                        int segLen = (lenHi << 8) | lenLo;
+                        if (segLen < 2) break;
+
+                        bool isSof = (marker >= 0xC0 && marker <= 0xCF) &&
+                                     marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+                        if (isSof && segLen >= 7)
+                        {
+                            byte[] sof = new byte[5];
+                            if (fs.Read(sof, 0, 5) == 5)
+                            {
+                                height = (sof[1] << 8) | sof[2];
+                                width = (sof[3] << 8) | sof[4];
+                                return width > 0 && height > 0;
+                            }
+                            break;
+                        }
+
+                        fs.Seek(segLen - 2, SeekOrigin.Current);
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         public static void LaunchKeymapper(string installDir)

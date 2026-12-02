@@ -26,6 +26,9 @@ namespace NeoKernel.Shared
         [JsonPropertyName("required_gb")]
         public double RequiredGb { get; set; } = 4.5;
 
+        [JsonPropertyName("wallpaper_url")]
+        public string? WallpaperUrl { get; set; }
+
         [JsonPropertyName("assets")]
         public List<ReleaseAsset> Assets { get; set; } = new();
 
@@ -543,6 +546,76 @@ namespace NeoKernel.Shared
             }
 
             File.Move(partPath, finalPath, overwrite: true);
+        }
+
+        /// <summary>
+        /// Best-effort fetch of the latest default wallpaper directly from GitHub (main branch or
+        /// manifest wallpaper_url) so swapping Installer/assets/default_wallpaper.jpg on GitHub
+        /// takes effect on every new online install without repacking Payload.zip.
+        /// Silently returns false if offline or invalid so the bundled wallpaper remains intact.
+        /// </summary>
+        public static async Task<bool> TryFetchLatestWallpaperAsync(
+            string manifestUrl,
+            ReleaseManifest? manifest,
+            string destWallpaperPath,
+            CancellationToken ct)
+        {
+            try
+            {
+                string? wpUrl = !string.IsNullOrWhiteSpace(manifest?.WallpaperUrl)
+                    ? manifest!.WallpaperUrl!.Trim()
+                    : TryBuildRawWallpaperUrl(manifestUrl);
+
+                if (string.IsNullOrWhiteSpace(wpUrl))
+                    return false;
+
+                using var client = CreateClient();
+                using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                reqCts.CancelAfter(TimeSpan.FromSeconds(12));
+
+                using var resp = await client.GetAsync(wpUrl, HttpCompletionOption.ResponseContentRead, reqCts.Token);
+                if (!resp.IsSuccessStatusCode)
+                    return false;
+
+                byte[] data = await resp.Content.ReadAsByteArrayAsync(reqCts.Token);
+                if (data.Length < 4096 || data.Length > 25 * 1024 * 1024)
+                    return false;
+
+                // Validate real image signature (JPEG, PNG, or WebP) so HTML error pages never overwrite the asset
+                bool isJpg = data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
+                bool isPng = data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47;
+                bool isWebp = data.Length >= 12 &&
+                              data[0] == (byte)'R' && data[1] == (byte)'I' && data[2] == (byte)'F' && data[3] == (byte)'F' &&
+                              data[8] == (byte)'W' && data[9] == (byte)'E' && data[10] == (byte)'B' && data[11] == (byte)'P';
+                if (!isJpg && !isPng && !isWebp)
+                    return false;
+
+                Directory.CreateDirectory(Path.GetDirectoryName(destWallpaperPath)!);
+                string tmp = destWallpaperPath + ".tmp";
+                await File.WriteAllBytesAsync(tmp, data, reqCts.Token);
+                File.Move(tmp, destWallpaperPath, overwrite: true);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string? TryBuildRawWallpaperUrl(string manifestUrl)
+        {
+            if (Uri.TryCreate(manifestUrl, UriKind.Absolute, out var uri) &&
+                uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
+            {
+                var segs = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                if (segs.Length >= 2)
+                    return $"https://raw.githubusercontent.com/{segs[0]}/{segs[1]}/main/Installer/assets/default_wallpaper.jpg";
+            }
+
+            if (!AppConstants.IsPlaceholderRepo(AppConstants.DefaultGitHubRepo))
+                return $"https://raw.githubusercontent.com/{AppConstants.DefaultGitHubRepo.Trim().Trim('/')}/main/Installer/assets/default_wallpaper.jpg";
+
+            return null;
         }
 
         public static async Task<string> ComputeSha256Async(string filePath, CancellationToken ct)
