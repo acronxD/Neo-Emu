@@ -1,0 +1,30 @@
+#include <windows.h>
+
+1 ICON "..\\assets\\logo.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 3,1,0,0
+ PRODUCTVERSION 3,1,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "NEO RK.14"
+            VALUE "FileDescription", "NEO RK.14 Setup"
+            VALUE "FileVersion", "3.1.0.0"
+            VALUE "InternalName", "NEO_RK14_Setup.exe"
+            VALUE "ProductName", "NEO RK.14"
+            VALUE "ProductVersion", "3.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

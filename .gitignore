@@ -1,0 +1,13 @@
+﻿bin/
+obj/
+out/
+Release/
+*.exe
+*.zip
+*.apk
+*.res
+*.obj
+*.pdb
+*.lib
+*.user
+.vs/

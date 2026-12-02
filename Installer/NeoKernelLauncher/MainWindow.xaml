@@ -1,0 +1,172 @@
+<Window x:Class="NeoKernel.Launcher.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="NEO RK.14" Width="600" Height="416"
+        WindowStartupLocation="CenterScreen"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" ResizeMode="CanMinimize">
+    <Border CornerRadius="16" Background="#090B12" BorderThickness="1.2" BorderBrush="#262B44">
+        <Border.Effect>
+            <DropShadowEffect Color="#000000" BlurRadius="26" ShadowDepth="0" Opacity="0.72"/>
+        </Border.Effect>
+
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="46"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="40"/>
+            </Grid.RowDefinitions>
+
+            <!-- Subtle Top Glow -->
+            <Border Grid.RowSpan="3" CornerRadius="16" IsHitTestVisible="False">
+                <Border.Background>
+                    <RadialGradientBrush Center="0.82,0.12" GradientOrigin="0.82,0.12" RadiusX="0.62" RadiusY="0.52">
+                        <GradientStop Color="#207C3AED" Offset="0"/>
+                        <GradientStop Color="#00090B12" Offset="1"/>
+                    </RadialGradientBrush>
+                </Border.Background>
+            </Border>
+
+            <!-- Title Bar -->
+            <Border Grid.Row="0" Background="#0D101B" CornerRadius="16,16,0,0" BorderBrush="#1C2136" BorderThickness="0,0,0,1"
+                    MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
+                <Grid Margin="16,0,10,0">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Image Source="/assets/logo.png" Width="22" Height="22" RenderOptions.BitmapScalingMode="HighQuality"/>
+                        <TextBlock Text="NEO RK.14" Foreground="#F8FAFC" FontWeight="SemiBold" FontSize="13" Margin="9,0,8,0" VerticalAlignment="Center"/>
+                        <Border Background="#181D32" CornerRadius="5" Padding="6,2" VerticalAlignment="Center">
+                            <TextBlock x:Name="VersionBadgeTxt" Text="v3.1.0" Foreground="#A78BFA" FontSize="10" FontWeight="SemiBold"/>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <Border Background="#14182A" BorderBrush="#242942" BorderThickness="1" CornerRadius="11" Padding="9,3" Margin="0,0,10,0">
+                            <StackPanel Orientation="Horizontal">
+                                <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="#64748B" Margin="0,0,6,0"/>
+                                <TextBlock x:Name="StatusText" Text="Ready" Foreground="#CBD5E1" FontSize="11" FontWeight="Medium"/>
+                            </StackPanel>
+                        </Border>
+                        <Button Style="{StaticResource ChromeMinButton}" Content="—" Click="Minimize_Click" FontSize="11.5" Margin="0,0,4,0"/>
+                        <Button Style="{StaticResource ChromeCloseButton}" Content="✕" Click="Close_Click" FontSize="12"/>
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Clean Main Content -->
+            <Grid Grid.Row="1" Margin="22,18,22,14">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="14"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+
+                <!-- Hero Launch Card -->
+                <Border Grid.Row="0" Background="#121524" BorderBrush="#22273F" BorderThickness="1" CornerRadius="13" Padding="16">
+                    <StackPanel>
+                        <Grid>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border CornerRadius="14" Background="#05070D" Padding="2" BorderBrush="#3C2F66" BorderThickness="1">
+                                    <Image Source="/assets/logo.png" Width="56" Height="56" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                </Border>
+                                <StackPanel Margin="14,0,0,0" VerticalAlignment="Center">
+                                    <TextBlock Text="NEO RK.14" Foreground="#F8FAFC" FontSize="20" FontWeight="Bold"/>
+                                    <TextBlock x:Name="HeroStateTxt" Text="Android 14 · Ready to play" Foreground="#94A3B8" FontSize="12.5" Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </StackPanel>
+
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <Button x:Name="LaunchBtn" Style="{StaticResource PrimaryCtaButton}" Width="134" Height="42" Click="Launch_Click">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock x:Name="LaunchIcon" Text="▶" FontSize="12" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="LaunchBtnText" Text="Play" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button x:Name="StopBtn" Style="{StaticResource GhostButton}" Width="74" Height="42" Margin="8,0,0,0"
+                                        Content="Stop" Click="Stop_Click" IsEnabled="False"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- Quiet Hypervisor Notice (only visible if virtualization is off) -->
+                        <Border x:Name="HvWarningBar" Background="#1E1912" BorderBrush="#78350F" BorderThickness="1"
+                                CornerRadius="8" Padding="10,6" Margin="0,12,0,0" Visibility="Collapsed">
+                            <TextBlock Text="Tip: Turn on Windows Hypervisor Platform in Windows Features for smoother performance."
+                                       Foreground="#FCD34D" FontSize="11" TextWrapping="Wrap"/>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <!-- Basic Settings Card -->
+                <Border Grid.Row="2" Background="#121524" BorderBrush="#22273F" BorderThickness="1" CornerRadius="13" Padding="16,14">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+
+                        <TextBlock Grid.Row="0" Text="Settings" Foreground="#94A3B8" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,11"/>
+
+                        <Grid Grid.Row="1">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.25*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="1*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="1*"/>
+                            </Grid.ColumnDefinitions>
+
+                            <StackPanel Grid.Column="0">
+                                <TextBlock Text="Display" Foreground="#CBD5E1" FontSize="11.5" Margin="0,0,0,5"/>
+                                <ComboBox x:Name="DisplayModeBox" Height="34" FontSize="12">
+                                    <ComboBoxItem Content="Landscape"/>
+                                    <ComboBoxItem Content="Portrait"/>
+                                </ComboBox>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2">
+                                <TextBlock Text="CPU" Foreground="#CBD5E1" FontSize="11.5" Margin="0,0,0,5"/>
+                                <ComboBox x:Name="CpuBox" Height="34" FontSize="12">
+                                    <ComboBoxItem Content="4 Cores" Tag="4"/>
+                                    <ComboBoxItem Content="6 Cores" Tag="6"/>
+                                    <ComboBoxItem Content="8 Cores" Tag="8"/>
+                                </ComboBox>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="4">
+                                <TextBlock Text="Memory" Foreground="#CBD5E1" FontSize="11.5" Margin="0,0,0,5"/>
+                                <ComboBox x:Name="RamBox" Height="34" FontSize="12">
+                                    <ComboBoxItem Content="4 GB" Tag="4096"/>
+                                    <ComboBoxItem Content="6 GB" Tag="6144"/>
+                                    <ComboBoxItem Content="8 GB" Tag="8192"/>
+                                </ComboBox>
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid Grid.Row="2" Margin="0,14,0,0" VerticalAlignment="Bottom">
+                            <CheckBox x:Name="AutoKmCheck" Content="Auto-start Keymapper" IsChecked="True" VerticalAlignment="Center"/>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <TextBlock x:Name="SettingsMsg" Text="" Foreground="#34D399" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                <Button Style="{StaticResource GhostButton}" Content="Save" Padding="18,0" Height="32" Click="ApplySettings_Click"/>
+                            </StackPanel>
+                        </Grid>
+                    </Grid>
+                </Border>
+            </Grid>
+
+            <!-- Minimal Footer Bar -->
+            <Border Grid.Row="2" Background="#0C0E18" CornerRadius="0,0,16,16" BorderBrush="#191D30" BorderThickness="0,1,0,0" Padding="12,0,16,0">
+                <Grid>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="KmToggleBtn" Style="{StaticResource QuietBarButton}" Content="Keymapper: Off" Click="Keymapper_Click"/>
+                        <TextBlock Text="·" Foreground="#334155" VerticalAlignment="Center" Margin="2,0"/>
+                        <Button Style="{StaticResource QuietBarButton}" Content="ADB Terminal" Click="AdbTerminal_Click"/>
+                        <TextBlock Text="·" Foreground="#334155" VerticalAlignment="Center" Margin="2,0"/>
+                        <Button Style="{StaticResource QuietBarButton}" Content="Open Folder" Click="OpenFolder_Click"/>
+                        <TextBlock Text="·" Foreground="#334155" VerticalAlignment="Center" Margin="2,0"/>
+                        <Button Style="{StaticResource QuietBarButton}" Content="Uninstall" Click="OpenUninstall_Click"/>
+                    </StackPanel>
+                    <TextBlock x:Name="FooterVersionTxt" Text="NEO RK.14 · v3.1.0" Foreground="#475569" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                </Grid>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

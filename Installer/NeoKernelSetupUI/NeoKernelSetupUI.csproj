@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>SetupUI</AssemblyName>
+    <RootNamespace>NeoKernel.Setup</RootNamespace>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <ApplicationIcon>..\assets\logo.ico</ApplicationIcon>
+    <AssemblyVersion>3.1.0.0</AssemblyVersion>
+    <FileVersion>3.1.0.0</FileVersion>
+    <Product>NEO RK.14 Setup</Product>
+    <AssemblyTitle>NEO RK.14 Setup</AssemblyTitle>
+    <Company>NEO RK.14</Company>
+    <Nullable>enable</Nullable>
+    <GitHubRepo Condition="'$(GitHubRepo)' == ''">acronxD/Neo-Emu</GitHubRepo>
+    <ReleaseTag Condition="'$(ReleaseTag)' == ''">latest</ReleaseTag>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="GitHubRepo" Value="$(GitHubRepo)" />
+    <AssemblyMetadata Include="ReleaseTag" Value="$(ReleaseTag)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\NeoKernelCore.cs" Link="Shared\NeoKernelCore.cs" />
+    <Compile Include="..\Shared\OnlinePackageDownloader.cs" Link="Shared\OnlinePackageDownloader.cs" />
+    <Resource Include="..\assets\logo.png" Link="assets\logo.png" />
+  </ItemGroup>
+</Project>

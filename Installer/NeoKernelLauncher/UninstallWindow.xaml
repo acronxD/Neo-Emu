@@ -1,0 +1,45 @@
+<Window x:Class="NeoKernel.Launcher.UninstallWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Uninstall NEO RK.14" Width="460" Height="270"
+        WindowStartupLocation="CenterScreen"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" ResizeMode="NoResize">
+    <Border CornerRadius="16" Background="#090B12" BorderThickness="1.2" BorderBrush="#262B44">
+        <Border.Effect>
+            <DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="0" Opacity="0.72"/>
+        </Border.Effect>
+
+        <Grid Margin="22">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <Grid Grid.Row="0">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Image Source="/assets/logo.png" Width="34" Height="34" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
+                        <TextBlock Text="Uninstall NEO RK.14" Foreground="#F8FAFC" FontSize="16" FontWeight="Bold"/>
+                        <TextBlock x:Name="PathLabel" Text="" Foreground="#64748B" FontSize="11" TextTrimming="CharacterEllipsis" MaxWidth="310"/>
+                    </StackPanel>
+                </StackPanel>
+                <Button HorizontalAlignment="Right" VerticalAlignment="Top" Style="{StaticResource ChromeCloseButton}" Content="✕" Click="Cancel_Click"/>
+            </Grid>
+
+            <StackPanel Grid.Row="1" VerticalAlignment="Center" Margin="0,8,0,8">
+                <TextBlock x:Name="PromptLabel" Text="This will remove NEO RK.14 and its shortcuts from your computer."
+                           Foreground="#CBD5E1" FontSize="13" TextWrapping="Wrap" LineHeight="20"/>
+                <CheckBox x:Name="KeepDataCheck" Content="Keep my saved games and data"
+                          Margin="0,14,0,0"/>
+                <ProgressBar x:Name="ProgBar" Height="8" Maximum="100" Value="0" Visibility="Collapsed" Margin="0,16,0,0"/>
+                <TextBlock x:Name="StatusTxt" Text="" Foreground="#94A3B8" FontSize="11.5" Margin="0,6,0,0"/>
+            </StackPanel>
+
+            <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="CancelBtn" Style="{StaticResource GhostButton}" Content="Cancel" Padding="16,8" Margin="0,0,8,0" Click="Cancel_Click"/>
+                <Button x:Name="UninstallBtn" Style="{StaticResource PrimaryCtaButton}" Content="Uninstall" Padding="20,8" Click="Uninstall_Click"/>
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>
