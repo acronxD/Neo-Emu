@@ -154,7 +154,8 @@ $manifestObj = [ordered]@{
     )
 }
 $manifestPath = Join-Path $ghDir 'manifest.json'
-$manifestObj | ConvertTo-Json -Depth 5 | Set-Content -Path $manifestPath -Encoding UTF8
+$manifestJson = $manifestObj | ConvertTo-Json -Depth 5
+[System.IO.File]::WriteAllText($manifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
 
 if (-not $WebOnly) {
     Write-Host '=== [5/5] Compiling SFX stub & assembling offline NEO_RK14_Setup.exe ==='
