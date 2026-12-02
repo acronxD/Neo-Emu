@@ -6,6 +6,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -79,8 +80,9 @@ namespace NeoKernel.Shared
                 AllowAutoRedirect = true,
                 MaxAutomaticRedirections = 10,
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
-                ConnectTimeout = TimeSpan.FromSeconds(20),
-                PooledConnectionLifetime = TimeSpan.FromMinutes(10)
+                ConnectTimeout = TimeSpan.FromSeconds(15),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+                ConnectCallback = ConnectWithHappyEyeballsAsync
             };
             var client = new HttpClient(handler)
             {
@@ -89,6 +91,105 @@ namespace NeoKernel.Shared
             client.DefaultRequestHeaders.UserAgent.ParseAdd($"NEO-RK14-Setup/{AppConstants.Version}");
             client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("*/*"));
             return client;
+        }
+
+        /// <summary>
+        /// Staggered parallel Happy-Eyeballs TCP connect across all resolved DNS IPs (IPv4 first).
+        /// Prevents 20-30s stalls when one of GitHub/Fastly's CDN IPs (e.g. 185.199.109.133) is
+        /// blackholed or dropped by the user's ISP.
+        /// </summary>
+        private static async ValueTask<Stream> ConnectWithHappyEyeballsAsync(
+            SocketsHttpConnectionContext context,
+            CancellationToken ct)
+        {
+            string host = context.DnsEndPoint.Host;
+            int port = context.DnsEndPoint.Port;
+
+            IPAddress[] allAddrs = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+            if (allAddrs.Length == 0)
+                throw new SocketException((int)SocketError.HostNotFound);
+
+            var ordered = allAddrs
+                .OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1)
+                .ToArray();
+
+            if (ordered.Length == 1)
+            {
+                var sock = new Socket(ordered[0].AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await sock.ConnectAsync(ordered[0], port, ct).ConfigureAwait(false);
+                    return new NetworkStream(sock, ownsSocket: true);
+                }
+                catch
+                {
+                    sock.Dispose();
+                    throw;
+                }
+            }
+
+            using var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var winnerTcs = new TaskCompletionSource<Socket>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int remaining = ordered.Length;
+            Exception? lastError = null;
+
+            async Task TryConnectAsync(IPAddress addr, int delayMs)
+            {
+                if (delayMs > 0)
+                {
+                    try
+                    {
+                        await Task.Delay(delayMs, raceCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (Interlocked.Decrement(ref remaining) == 0)
+                            winnerTcs.TrySetException(Volatile.Read(ref lastError) ?? new OperationCanceledException(ct));
+                        return;
+                    }
+                }
+
+                var sock = new Socket(addr.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(raceCts.Token);
+                    attemptCts.CancelAfter(TimeSpan.FromSeconds(8));
+                    await sock.ConnectAsync(addr, port, attemptCts.Token).ConfigureAwait(false);
+
+                    if (winnerTcs.TrySetResult(sock))
+                    {
+                        raceCts.Cancel();
+                        return;
+                    }
+                    sock.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    sock.Dispose();
+                    Volatile.Write(ref lastError, ex);
+                    if (Interlocked.Decrement(ref remaining) == 0)
+                        winnerTcs.TrySetException(ex);
+                }
+            }
+
+            var tasks = new Task[ordered.Length];
+            for (int i = 0; i < ordered.Length; i++)
+                tasks[i] = TryConnectAsync(ordered[i], i * 200);
+
+            Socket winner;
+            try
+            {
+                winner = await winnerTcs.Task.ConfigureAwait(false);
+            }
+            catch
+            {
+                raceCts.Cancel();
+                try { await Task.WhenAll(tasks).ConfigureAwait(false); } catch { }
+                throw;
+            }
+
+            _ = Task.WhenAll(tasks).ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+            return new NetworkStream(winner, ownsSocket: true);
         }
 
         public static string GetCacheDir(string version)
@@ -110,52 +211,78 @@ namespace NeoKernel.Shared
                 throw new InvalidOperationException($"Invalid download URL: {manifestUrl}");
 
             using var client = CreateClient();
-            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            reqCts.CancelAfter(TimeSpan.FromSeconds(30));
+            const int maxAttempts = 3;
+            Exception? lastEx = null;
 
-            HttpResponseMessage resp;
-            try
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                resp = await client.GetAsync(manifestUri, HttpCompletionOption.ResponseContentRead, reqCts.Token);
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                throw new IOException("Could not reach GitHub. Please check your internet connection and try again.");
-            }
-            catch (HttpRequestException)
-            {
-                throw new IOException("Unable to connect to the download server. Check your internet connection and try again.");
-            }
+                ct.ThrowIfCancellationRequested();
+                using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                reqCts.CancelAfter(TimeSpan.FromSeconds(20));
 
-            using (resp)
-            {
-                if (resp.StatusCode == HttpStatusCode.NotFound)
-                    throw new IOException("Release package was not found on GitHub. Make sure the release is published with manifest.json.");
-                if (!resp.IsSuccessStatusCode)
-                    throw new IOException($"Download server returned an error ({(int)resp.StatusCode}). Please try again later.");
-
-                string json = await resp.Content.ReadAsStringAsync(reqCts.Token);
-                var manifest = JsonSerializer.Deserialize<ReleaseManifest>(json, JsonOpts)
-                    ?? throw new InvalidDataException("Release manifest is empty or invalid.");
-
-                if (manifest.Assets == null || manifest.Assets.Count == 0)
-                    throw new InvalidDataException("Release manifest does not list any downloadable files.");
-
-                // Resolve relative URLs against the original manifest request directory
-                // (not the final CDN redirect host like objects.githubusercontent.com).
-                var baseDirUri = new Uri(manifestUri, "./");
-                foreach (var asset in manifest.Assets)
+                HttpResponseMessage resp;
+                try
                 {
-                    if (string.IsNullOrWhiteSpace(asset.Name))
-                        throw new InvalidDataException("Release manifest contains an asset without a filename.");
-
-                    string rawUrl = string.IsNullOrWhiteSpace(asset.Url) ? asset.Name : asset.Url.Trim();
-                    if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out _))
-                        asset.Url = new Uri(baseDirUri, rawUrl).AbsoluteUri;
+                    resp = await client.GetAsync(manifestUri, HttpCompletionOption.ResponseContentRead, reqCts.Token);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (attempt < maxAttempts)
+                {
+                    lastEx = ex;
+                    await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+                    continue;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw new IOException("Could not reach GitHub. Please check your internet connection and try again.");
+                }
+                catch (HttpRequestException ex)
+                {
+                    throw new IOException($"Unable to connect to the download server ({ex.Message}). Check your internet connection and try again.", ex);
                 }
 
-                return manifest;
+                using (resp)
+                {
+                    if (resp.StatusCode == HttpStatusCode.NotFound)
+                        throw new IOException("Release package was not found on GitHub. Make sure the release is published with manifest.json.");
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        if (attempt < maxAttempts && (int)resp.StatusCode >= 500)
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+                            continue;
+                        }
+                        throw new IOException($"Download server returned an error ({(int)resp.StatusCode}). Please try again later.");
+                    }
+
+                    string json = await resp.Content.ReadAsStringAsync(reqCts.Token);
+                    var manifest = JsonSerializer.Deserialize<ReleaseManifest>(json, JsonOpts)
+                        ?? throw new InvalidDataException("Release manifest is empty or invalid.");
+
+                    if (manifest.Assets == null || manifest.Assets.Count == 0)
+                        throw new InvalidDataException("Release manifest does not list any downloadable files.");
+
+                    // Resolve relative URLs against the original manifest request directory
+                    // (not the final CDN redirect host like release-assets.githubusercontent.com).
+                    var baseDirUri = new Uri(manifestUri, "./");
+                    foreach (var asset in manifest.Assets)
+                    {
+                        if (string.IsNullOrWhiteSpace(asset.Name))
+                            throw new InvalidDataException("Release manifest contains an asset without a filename.");
+
+                        string rawUrl = string.IsNullOrWhiteSpace(asset.Url) ? asset.Name : asset.Url.Trim();
+                        if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out _))
+                            asset.Url = new Uri(baseDirUri, rawUrl).AbsoluteUri;
+                    }
+
+                    return manifest;
+                }
             }
+
+            throw new IOException("Could not reach GitHub. Please check your internet connection and try again.", lastEx);
         }
 
         public static async Task<List<DownloadedAsset>> DownloadAllAsync(
