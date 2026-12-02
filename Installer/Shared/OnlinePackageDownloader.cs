@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -8,10 +9,12 @@ using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace NeoKernel.Shared
 {
@@ -69,6 +72,11 @@ namespace NeoKernel.Shared
 
     public static class OnlinePackageDownloader
     {
+        public const int ParallelStreams = 6;
+        private const int ChunkSizeBytes = 4 * 1024 * 1024; // 4 MB dynamic work-stealing chunks
+        private const long MinParallelFileSize = 8 * 1024 * 1024;
+        private static int _ipRoundRobin;
+
         private static readonly JsonSerializerOptions JsonOpts = new()
         {
             PropertyNameCaseInsensitive = true,
@@ -76,15 +84,16 @@ namespace NeoKernel.Shared
             AllowTrailingCommas = true
         };
 
-        private static HttpClient CreateClient()
+        private static HttpClient CreateClient(int maxConns = 12)
         {
             var handler = new SocketsHttpHandler
             {
                 AllowAutoRedirect = true,
                 MaxAutomaticRedirections = 10,
+                MaxConnectionsPerServer = maxConns,
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
                 ConnectTimeout = TimeSpan.FromSeconds(15),
-                PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5),
                 ConnectCallback = ConnectWithHappyEyeballsAsync
             };
             var client = new HttpClient(handler)
@@ -97,9 +106,9 @@ namespace NeoKernel.Shared
         }
 
         /// <summary>
-        /// Staggered parallel Happy-Eyeballs TCP connect across all resolved DNS IPs (IPv4 first).
-        /// Prevents 20-30s stalls when one of GitHub/Fastly's CDN IPs (e.g. 185.199.109.133) is
-        /// blackholed or dropped by the user's ISP.
+        /// Staggered parallel Happy-Eyeballs TCP connect across all resolved DNS IPs (IPv4 first),
+        /// rotating starting IP across parallel connections to spread load across healthy CDN edges
+        /// while instantly bypassing blackholed/dead IPs (e.g. Fastly 185.199.109.133).
         /// </summary>
         private static async ValueTask<Stream> ConnectWithHappyEyeballsAsync(
             SocketsHttpConnectionContext context,
@@ -112,9 +121,19 @@ namespace NeoKernel.Shared
             if (allAddrs.Length == 0)
                 throw new SocketException((int)SocketError.HostNotFound);
 
-            var ordered = allAddrs
-                .OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1)
-                .ToArray();
+            var ipv4 = allAddrs.Where(a => a.AddressFamily == AddressFamily.InterNetwork).ToArray();
+            var ipv6 = allAddrs.Where(a => a.AddressFamily != AddressFamily.InterNetwork).ToArray();
+
+            // Rotate IPv4 order across connections so parallel streams balance across all healthy CDN edges
+            var orderedList = new List<IPAddress>(allAddrs.Length);
+            if (ipv4.Length > 0)
+            {
+                int start = (int)((uint)Interlocked.Increment(ref _ipRoundRobin) % (uint)ipv4.Length);
+                for (int i = 0; i < ipv4.Length; i++)
+                    orderedList.Add(ipv4[(start + i) % ipv4.Length]);
+            }
+            orderedList.AddRange(ipv6);
+            var ordered = orderedList.ToArray();
 
             if (ordered.Length == 1)
             {
@@ -177,7 +196,7 @@ namespace NeoKernel.Shared
 
             var tasks = new Task[ordered.Length];
             for (int i = 0; i < ordered.Length; i++)
-                tasks[i] = TryConnectAsync(ordered[i], i * 200);
+                tasks[i] = TryConnectAsync(ordered[i], i * 150);
 
             Socket winner;
             try
@@ -213,7 +232,7 @@ namespace NeoKernel.Shared
             if (!Uri.TryCreate(manifestUrl, UriKind.Absolute, out var manifestUri))
                 throw new InvalidOperationException($"Invalid download URL: {manifestUrl}");
 
-            using var client = CreateClient();
+            using var client = CreateClient(4);
             const int maxAttempts = 3;
             Exception? lastEx = null;
 
@@ -295,7 +314,7 @@ namespace NeoKernel.Shared
             CancellationToken ct)
         {
             Directory.CreateDirectory(cacheDir);
-            using var client = CreateClient();
+            using var client = CreateClient(ParallelStreams + 4);
 
             long totalExpected = manifest.Assets.Sum(a => Math.Max(0L, a.Size));
             long completedBeforeCurrent = 0;
@@ -308,6 +327,7 @@ namespace NeoKernel.Shared
                 string safeName = Path.GetFileName(asset.Name);
                 string finalPath = Path.Combine(cacheDir, safeName);
                 string partPath = finalPath + ".part";
+                string statePath = finalPath + ".chunks";
 
                 // Reuse already verified cached file if present
                 if (File.Exists(finalPath))
@@ -340,17 +360,42 @@ namespace NeoKernel.Shared
                     try { File.Delete(finalPath); } catch { }
                 }
 
-                await DownloadSingleWithResumeAsync(
-                    client,
-                    asset,
-                    partPath,
-                    finalPath,
-                    completedBeforeCurrent,
-                    totalExpected,
-                    idx + 1,
-                    manifest.Assets.Count,
-                    onProgress,
-                    ct);
+                // Probe whether server supports Range (206) and resolve final CDN URL
+                var probe = await ProbeRangeSupportAsync(client, asset, ct);
+                long assetSize = asset.Size > 0 ? asset.Size : probe.TotalLength;
+                long effectiveTotal = Math.Max(totalExpected, completedBeforeCurrent + assetSize);
+
+                if (probe.SupportsRange && assetSize >= MinParallelFileSize)
+                {
+                    await DownloadParallelChunkedAsync(
+                        client,
+                        asset,
+                        probe.ResolvedUrl,
+                        assetSize,
+                        partPath,
+                        statePath,
+                        finalPath,
+                        completedBeforeCurrent,
+                        effectiveTotal,
+                        idx + 1,
+                        manifest.Assets.Count,
+                        onProgress,
+                        ct);
+                }
+                else
+                {
+                    await DownloadSingleWithResumeAsync(
+                        client,
+                        asset,
+                        partPath,
+                        finalPath,
+                        completedBeforeCurrent,
+                        effectiveTotal,
+                        idx + 1,
+                        manifest.Assets.Count,
+                        onProgress,
+                        ct);
+                }
 
                 long finalLen = new FileInfo(finalPath).Length;
                 completedBeforeCurrent += finalLen;
@@ -359,6 +404,361 @@ namespace NeoKernel.Shared
 
             return results;
         }
+
+        private readonly record struct RangeProbeResult(bool SupportsRange, long TotalLength, string ResolvedUrl);
+
+        private static async Task<RangeProbeResult> ProbeRangeSupportAsync(
+            HttpClient client,
+            ReleaseAsset asset,
+            CancellationToken ct)
+        {
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, asset.Url);
+                    req.Headers.Range = new RangeHeaderValue(0, 0);
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    cts.CancelAfter(TimeSpan.FromSeconds(20));
+
+                    using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                    if (resp.StatusCode == HttpStatusCode.PartialContent)
+                    {
+                        long len = resp.Content.Headers.ContentRange?.Length ?? asset.Size;
+                        string resolved = resp.RequestMessage?.RequestUri?.AbsoluteUri ?? asset.Url;
+                        return new RangeProbeResult(len > 0, len, resolved);
+                    }
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        long len = resp.Content.Headers.ContentLength ?? asset.Size;
+                        string resolved = resp.RequestMessage?.RequestUri?.AbsoluteUri ?? asset.Url;
+                        return new RangeProbeResult(false, len, resolved);
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    if (attempt < 3)
+                        await Task.Delay(TimeSpan.FromSeconds(attempt), ct);
+                }
+            }
+
+            return new RangeProbeResult(false, asset.Size, asset.Url);
+        }
+
+        // ---------------- 6-Stream Parallel Dynamic-Chunk Downloader ----------------
+
+        private static readonly byte[] ChunkStateMagic = Encoding.ASCII.GetBytes("NEOC1");
+
+        private static bool[] LoadOrInitChunkBitmap(string statePath, string partPath, long fileSize, int chunkSize, int chunkCount)
+        {
+            var done = new bool[chunkCount];
+            try
+            {
+                if (File.Exists(statePath) && File.Exists(partPath) && new FileInfo(partPath).Length == fileSize)
+                {
+                    byte[] raw = File.ReadAllBytes(statePath);
+                    int headerLen = ChunkStateMagic.Length + 8 + 4 + 4;
+                    if (raw.Length == headerLen + chunkCount &&
+                        raw.AsSpan(0, ChunkStateMagic.Length).SequenceEqual(ChunkStateMagic))
+                    {
+                        long savedSize = BitConverter.ToInt64(raw, 5);
+                        int savedChunkSize = BitConverter.ToInt32(raw, 13);
+                        int savedCount = BitConverter.ToInt32(raw, 17);
+                        if (savedSize == fileSize && savedChunkSize == chunkSize && savedCount == chunkCount)
+                        {
+                            for (int i = 0; i < chunkCount; i++)
+                                done[i] = raw[headerLen + i] != 0;
+                            return done;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // Clean any stale partial/state file from a previous non-chunked or mismatched download
+            try { if (File.Exists(statePath)) File.Delete(statePath); } catch { }
+            return done;
+        }
+
+        private static void SaveChunkBitmap(string statePath, long fileSize, int chunkSize, bool[] done)
+        {
+            try
+            {
+                int headerLen = ChunkStateMagic.Length + 8 + 4 + 4;
+                byte[] buf = new byte[headerLen + done.Length];
+                Buffer.BlockCopy(ChunkStateMagic, 0, buf, 0, ChunkStateMagic.Length);
+                BitConverter.TryWriteBytes(buf.AsSpan(5, 8), fileSize);
+                BitConverter.TryWriteBytes(buf.AsSpan(13, 4), chunkSize);
+                BitConverter.TryWriteBytes(buf.AsSpan(17, 4), done.Length);
+                for (int i = 0; i < done.Length; i++)
+                    buf[headerLen + i] = done[i] ? (byte)1 : (byte)0;
+
+                string tmp = statePath + ".tmp";
+                File.WriteAllBytes(tmp, buf);
+                File.Move(tmp, statePath, overwrite: true);
+            }
+            catch { }
+        }
+
+        private static async Task DownloadParallelChunkedAsync(
+            HttpClient client,
+            ReleaseAsset asset,
+            string initialResolvedUrl,
+            long fileSize,
+            string partPath,
+            string statePath,
+            string finalPath,
+            long baseCompleted,
+            long overallTotal,
+            int assetIdx,
+            int assetCount,
+            Action<DownloadProgress> onProgress,
+            CancellationToken ct)
+        {
+            string safeName = Path.GetFileName(asset.Name);
+            int chunkCount = (int)((fileSize + ChunkSizeBytes - 1) / ChunkSizeBytes);
+            bool[] chunkDone = LoadOrInitChunkBitmap(statePath, partPath, fileSize, ChunkSizeBytes, chunkCount);
+
+            long GetChunkLength(int idx)
+            {
+                long start = (long)idx * ChunkSizeBytes;
+                return Math.Min(ChunkSizeBytes, fileSize - start);
+            }
+
+            long alreadyDoneBytes = 0;
+            var pendingQueue = new ConcurrentQueue<int>();
+            for (int i = 0; i < chunkCount; i++)
+            {
+                if (chunkDone[i])
+                    alreadyDoneBytes += GetChunkLength(i);
+                else
+                    pendingQueue.Enqueue(i);
+            }
+
+            bool isResuming = alreadyDoneBytes > 0 && pendingQueue.Count > 0;
+            if (pendingQueue.IsEmpty)
+            {
+                await VerifyAndFinalizeAsync(
+                    asset, partPath, statePath, finalPath,
+                    baseCompleted + fileSize, Math.Max(overallTotal, baseCompleted + fileSize),
+                    assetIdx, assetCount, onProgress, ct);
+                return;
+            }
+
+            // Pre-allocate target .part file once (if not already matching fileSize)
+            using (var initFs = new FileStream(partPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite))
+            {
+                if (initFs.Length != fileSize)
+                    initFs.SetLength(fileSize);
+            }
+            SaveChunkBitmap(statePath, fileSize, ChunkSizeBytes, chunkDone);
+
+            // Thread-safe signed CDN URL holder (auto-refreshes every 20 min or on 403/410)
+            string currentUrl = initialResolvedUrl;
+            DateTime urlResolvedAt = DateTime.UtcNow;
+            var urlRefreshLock = new SemaphoreSlim(1, 1);
+
+            async Task<string> GetActiveUrlAsync(bool forceRefresh, CancellationToken token)
+            {
+                if (!forceRefresh && (DateTime.UtcNow - urlResolvedAt).TotalMinutes < 20)
+                    return Volatile.Read(ref currentUrl);
+
+                await urlRefreshLock.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (!forceRefresh && (DateTime.UtcNow - urlResolvedAt).TotalMinutes < 20)
+                        return currentUrl;
+                    var p = await ProbeRangeSupportAsync(client, asset, token).ConfigureAwait(false);
+                    currentUrl = string.IsNullOrWhiteSpace(p.ResolvedUrl) ? asset.Url : p.ResolvedUrl;
+                    urlResolvedAt = DateTime.UtcNow;
+                    return currentUrl;
+                }
+                finally
+                {
+                    urlRefreshLock.Release();
+                }
+            }
+
+            long liveFileBytes = alreadyDoneBytes;
+            var stateLock = new object();
+            int workerCount = Math.Min(ParallelStreams, pendingQueue.Count);
+
+            using var failCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var workToken = failCts.Token;
+
+            // Smooth 2.5-second sliding window progress reporter
+            var progressSw = Stopwatch.StartNew();
+            var window = new Queue<(double TimeSec, long Bytes)>();
+            window.Enqueue((0.0, alreadyDoneBytes));
+
+            using var reporterCts = CancellationTokenSource.CreateLinkedTokenSource(workToken);
+            var reporterTask = Task.Run(async () =>
+            {
+                long effTotal = Math.Max(overallTotal, baseCompleted + fileSize);
+                while (!reporterCts.Token.IsCancellationRequested)
+                {
+                    try { await Task.Delay(250, reporterCts.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+
+                    double nowSec = progressSw.Elapsed.TotalSeconds;
+                    long curBytes = Math.Clamp(Volatile.Read(ref liveFileBytes), 0, fileSize);
+                    window.Enqueue((nowSec, curBytes));
+
+                    while (window.Count > 2 && nowSec - window.Peek().TimeSec > 2.5)
+                        window.Dequeue();
+
+                    var oldest = window.Peek();
+                    double dt = nowSec - oldest.TimeSec;
+                    double speed = dt > 0.25 ? Math.Max(0, (curBytes - oldest.Bytes) / dt) : 0;
+
+                    long overallDone = baseCompleted + curBytes;
+                    double? eta = speed > 1024 && effTotal > overallDone
+                        ? (effTotal - overallDone) / speed
+                        : null;
+
+                    string status = isResuming && nowSec < 2.0
+                        ? "Resuming download..."
+                        : $"Downloading ({workerCount}× parallel)...";
+
+                    onProgress(new DownloadProgress(
+                        overallDone, effTotal, speed, eta, status, safeName, assetIdx, assetCount));
+                }
+            }, CancellationToken.None);
+
+            // Open a single overlapped SafeFileHandle for lock-free concurrent RandomAccess.WriteAsync
+            using SafeFileHandle handle = File.OpenHandle(
+                partPath,
+                FileMode.Open,
+                FileAccess.Write,
+                FileShare.ReadWrite,
+                FileOptions.Asynchronous | FileOptions.RandomAccess);
+
+            try
+            {
+                var workers = new Task[workerCount];
+                for (int w = 0; w < workerCount; w++)
+                {
+                    workers[w] = Task.Run(async () =>
+                    {
+                        byte[] buf = new byte[256 * 1024];
+
+                        while (pendingQueue.TryDequeue(out int chunkIdx))
+                        {
+                            workToken.ThrowIfCancellationRequested();
+                            long chunkStart = (long)chunkIdx * ChunkSizeBytes;
+                            long chunkLen = GetChunkLength(chunkIdx);
+                            long chunkEnd = chunkStart + chunkLen - 1;
+
+                            const int maxChunkAttempts = 5;
+                            Exception? chunkErr = null;
+                            bool chunkOk = false;
+
+                            for (int attempt = 1; attempt <= maxChunkAttempts; attempt++)
+                            {
+                                workToken.ThrowIfCancellationRequested();
+                                long writtenThisAttempt = 0;
+                                try
+                                {
+                                    bool forceRefresh = attempt >= 3;
+                                    string targetUrl = await GetActiveUrlAsync(forceRefresh, workToken).ConfigureAwait(false);
+
+                                    using var req = new HttpRequestMessage(HttpMethod.Get, targetUrl);
+                                    req.Headers.Range = new RangeHeaderValue(chunkStart, chunkEnd);
+
+                                    using var hdrCts = CancellationTokenSource.CreateLinkedTokenSource(workToken);
+                                    hdrCts.CancelAfter(TimeSpan.FromSeconds(25));
+
+                                    using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, hdrCts.Token).ConfigureAwait(false);
+
+                                    if (resp.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized or HttpStatusCode.Gone)
+                                    {
+                                        await GetActiveUrlAsync(forceRefresh: true, workToken).ConfigureAwait(false);
+                                        throw new IOException($"Signed URL expired ({(int)resp.StatusCode}), refreshing.");
+                                    }
+
+                                    if (resp.StatusCode != HttpStatusCode.PartialContent)
+                                        throw new IOException($"Expected 206 Partial Content for chunk {chunkIdx}, got {(int)resp.StatusCode}.");
+
+                                    await using var netStream = await resp.Content.ReadAsStreamAsync(workToken).ConfigureAwait(false);
+
+                                    while (writtenThisAttempt < chunkLen)
+                                    {
+                                        int want = (int)Math.Min(buf.Length, chunkLen - writtenThisAttempt);
+                                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(workToken);
+                                        readCts.CancelAfter(TimeSpan.FromSeconds(25));
+
+                                        int read = await netStream.ReadAsync(buf.AsMemory(0, want), readCts.Token).ConfigureAwait(false);
+                                        if (read == 0) break;
+
+                                        await RandomAccess.WriteAsync(
+                                            handle,
+                                            buf.AsMemory(0, read),
+                                            chunkStart + writtenThisAttempt,
+                                            workToken).ConfigureAwait(false);
+
+                                        writtenThisAttempt += read;
+                                        Interlocked.Add(ref liveFileBytes, read);
+                                    }
+
+                                    if (writtenThisAttempt != chunkLen)
+                                        throw new IOException($"Short chunk {chunkIdx} ({writtenThisAttempt}/{chunkLen} bytes).");
+
+                                    lock (stateLock)
+                                    {
+                                        chunkDone[chunkIdx] = true;
+                                        SaveChunkBitmap(statePath, fileSize, ChunkSizeBytes, chunkDone);
+                                    }
+                                    chunkOk = true;
+                                    break;
+                                }
+                                catch (OperationCanceledException) when (ct.IsCancellationRequested || workToken.IsCancellationRequested)
+                                {
+                                    if (writtenThisAttempt > 0)
+                                        Interlocked.Add(ref liveFileBytes, -writtenThisAttempt);
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    if (writtenThisAttempt > 0)
+                                        Interlocked.Add(ref liveFileBytes, -writtenThisAttempt);
+                                    chunkErr = ex;
+                                    if (attempt < maxChunkAttempts)
+                                        await Task.Delay(TimeSpan.FromSeconds(Math.Min(6, attempt * 1.5)), workToken).ConfigureAwait(false);
+                                }
+                            }
+
+                            if (!chunkOk)
+                            {
+                                failCts.Cancel();
+                                throw new IOException($"Chunk download failed after {maxChunkAttempts} retries ({chunkErr?.Message}).", chunkErr);
+                            }
+                        }
+                    }, CancellationToken.None);
+                }
+
+                await Task.WhenAll(workers).ConfigureAwait(false);
+            }
+            finally
+            {
+                reporterCts.Cancel();
+                try { await reporterTask.ConfigureAwait(false); } catch { }
+            }
+
+            // Ensure OS file handle is closed before hashing & renaming
+            handle.Dispose();
+
+            await VerifyAndFinalizeAsync(
+                asset, partPath, statePath, finalPath,
+                baseCompleted + fileSize, Math.Max(overallTotal, baseCompleted + fileSize),
+                assetIdx, assetCount, onProgress, ct);
+        }
+
+        // ---------------- Single-Stream Fallback Downloader (small files / non-Range servers) ----------------
 
         private static async Task DownloadSingleWithResumeAsync(
             HttpClient client,
@@ -388,10 +788,9 @@ namespace NeoKernel.Shared
                         existingPartLen = 0;
                     }
 
-                    // If partial file already reached target size, jump straight to verify
                     if (asset.Size > 0 && existingPartLen == asset.Size)
                     {
-                        await VerifyAndFinalizeAsync(asset, partPath, finalPath, baseCompleted + existingPartLen, Math.Max(overallTotal, baseCompleted + existingPartLen), assetIdx, assetCount, onProgress, ct);
+                        await VerifyAndFinalizeAsync(asset, partPath, null, finalPath, baseCompleted + existingPartLen, Math.Max(overallTotal, baseCompleted + existingPartLen), assetIdx, assetCount, onProgress, ct);
                         return;
                     }
 
@@ -407,7 +806,6 @@ namespace NeoKernel.Shared
                     if (resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
                     {
                         try { File.Delete(partPath); } catch { }
-                        existingPartLen = 0;
                         continue;
                     }
 
@@ -430,45 +828,47 @@ namespace NeoKernel.Shared
                         256 * 1024,
                         useAsync: true))
                     {
-                        byte[] buf = new byte[128 * 1024];
+                        byte[] buf = new byte[256 * 1024];
                         long fileDone = fileOffset;
-                        long sessionBytes = 0;
-                        var sessionSw = Stopwatch.StartNew();
-                        var tickSw = Stopwatch.StartNew();
-                        long tickBytes = 0;
-                        double smoothSpeed = 0;
+                        var sw = Stopwatch.StartNew();
+                        var window = new Queue<(double TimeSec, long Bytes)>();
+                        window.Enqueue((0.0, fileDone));
+                        double lastEmit = 0;
 
                         while (true)
                         {
                             using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                            readCts.CancelAfter(TimeSpan.FromSeconds(45));
+                            readCts.CancelAfter(TimeSpan.FromSeconds(35));
 
                             int read = await netStream.ReadAsync(buf.AsMemory(0, buf.Length), readCts.Token);
                             if (read == 0) break;
 
                             await fs.WriteAsync(buf.AsMemory(0, read), ct);
                             fileDone += read;
-                            sessionBytes += read;
-                            tickBytes += read;
 
-                            if (tickSw.ElapsedMilliseconds >= 120)
+                            double nowSec = sw.Elapsed.TotalSeconds;
+                            if (nowSec - lastEmit >= 0.25)
                             {
-                                double instSpeed = tickBytes / Math.Max(0.05, tickSw.Elapsed.TotalSeconds);
-                                smoothSpeed = smoothSpeed <= 0 ? instSpeed : (smoothSpeed * 0.7 + instSpeed * 0.3);
-                                tickSw.Restart();
-                                tickBytes = 0;
+                                lastEmit = nowSec;
+                                window.Enqueue((nowSec, fileDone));
+                                while (window.Count > 2 && nowSec - window.Peek().TimeSec > 2.5)
+                                    window.Dequeue();
+
+                                var oldest = window.Peek();
+                                double dt = nowSec - oldest.TimeSec;
+                                double speed = dt > 0.25 ? Math.Max(0, (fileDone - oldest.Bytes) / dt) : 0;
 
                                 long overallDone = baseCompleted + fileDone;
-                                double? eta = smoothSpeed > 1024 && effectiveTotal > overallDone
-                                    ? (effectiveTotal - overallDone) / smoothSpeed
+                                double? eta = speed > 1024 && effectiveTotal > overallDone
+                                    ? (effectiveTotal - overallDone) / speed
                                     : null;
 
                                 onProgress(new DownloadProgress(
                                     overallDone,
                                     effectiveTotal,
-                                    smoothSpeed,
+                                    speed,
                                     eta,
-                                    isResumed && sessionSw.Elapsed.TotalSeconds < 2 ? "Resuming download..." : "Downloading files...",
+                                    isResumed && nowSec < 2 ? "Resuming download..." : "Downloading files...",
                                     safeName,
                                     assetIdx,
                                     assetCount));
@@ -482,7 +882,7 @@ namespace NeoKernel.Shared
                     if (asset.Size > 0 && finalDownloaded != asset.Size)
                         throw new IOException($"Incomplete download ({finalDownloaded} / {asset.Size} bytes).");
 
-                    await VerifyAndFinalizeAsync(asset, partPath, finalPath, baseCompleted + finalDownloaded, Math.Max(overallTotal, baseCompleted + finalDownloaded), assetIdx, assetCount, onProgress, ct);
+                    await VerifyAndFinalizeAsync(asset, partPath, null, finalPath, baseCompleted + finalDownloaded, Math.Max(overallTotal, baseCompleted + finalDownloaded), assetIdx, assetCount, onProgress, ct);
                     return;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -517,6 +917,7 @@ namespace NeoKernel.Shared
         private static async Task VerifyAndFinalizeAsync(
             ReleaseAsset asset,
             string partPath,
+            string? statePath,
             string finalPath,
             long overallDone,
             long overallTotal,
@@ -541,11 +942,13 @@ namespace NeoKernel.Shared
                 if (!actual.Equals(asset.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
                 {
                     try { File.Delete(partPath); } catch { }
+                    try { if (!string.IsNullOrEmpty(statePath)) File.Delete(statePath); } catch { }
                     throw new InvalidDataException("Downloaded file check failed (file may be corrupted). Please try again.");
                 }
             }
 
             File.Move(partPath, finalPath, overwrite: true);
+            try { if (!string.IsNullOrEmpty(statePath) && File.Exists(statePath)) File.Delete(statePath); } catch { }
         }
 
         /// <summary>
@@ -569,7 +972,7 @@ namespace NeoKernel.Shared
                 if (string.IsNullOrWhiteSpace(wpUrl))
                     return false;
 
-                using var client = CreateClient();
+                using var client = CreateClient(4);
                 using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 reqCts.CancelAfter(TimeSpan.FromSeconds(12));
 
@@ -581,7 +984,6 @@ namespace NeoKernel.Shared
                 if (data.Length < 4096 || data.Length > 25 * 1024 * 1024)
                     return false;
 
-                // Validate real image signature (JPEG, PNG, or WebP) so HTML error pages never overwrite the asset
                 bool isJpg = data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF;
                 bool isPng = data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47;
                 bool isWebp = data.Length >= 12 &&
